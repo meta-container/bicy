@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Click Bike — Retro Finish</title>
+  <style>
+    :root{
+      --bg:#071019;
+      --ground:#163447;
+      --accent:#ffcc33;
+      --panel:#0b2633;
+      --text:#cfeef8;
+    }
+    html,body{height:100%;margin:0;background:linear-gradient(180deg,var(--bg),#03111a);font-family: "Courier New", monospace;color:var(--text);}
+    .wrap{display:flex;flex-direction:column;min-height:100vh;align-items:center;justify-content:center;gap:12px;padding:16px;}
+    canvas{background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(0,0,0,0));border:6px solid var(--panel);image-rendering:pixelated;display:block;max-width:100%;height:auto;}
+    header{display:flex;align-items:center;gap:12px;}
+    h1{font-size:18px;margin:0;color:var(--accent);letter-spacing:1px;}
+    .hud{display:flex;gap:12px;align-items:center;}
+    .panel{background:rgba(0,0,0,0.35);padding:8px 10px;border-radius:6px;border:1px solid rgba(255,255,255,0.03);font-size:13px;}
+    .controls{font-size:12px;color:#9fd6e6;opacity:0.9}
+    .overlay{
+      position:fixed;left:0;top:0;right:0;bottom:0;
+      display:flex;align-items:center;justify-content:center;
+      background:linear-gradient(180deg, rgba(0,0,0,0.4), rgba(0,0,0,0.65));
+      z-index:999;backdrop-filter:blur(2px);
+    }
+    .card{background:var(--panel);padding:18px;border-radius:10px;color:var(--text);box-shadow:0 6px 22px rgba(0,0,0,0.6);text-align:center}
+    button{background:var(--accent);border:none;padding:8px 12px;border-radius:6px;cursor:pointer;font-weight:bold}
+    footer{font-size:12px;color:#8fb7c5;margin-top:6px}
+    @media (max-width:500px){ h1{font-size:14px} .panel{font-size:12px} }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Click Bike — Retro Finish</h1>
+      <div class="hud">
+        <div class="panel" id="info">Speed: 0.00 | Distance: 0 / 100%</div>
+        <div class="panel controls">Click (or tap) to speed up — hold not required</div>
+      </div>
+    </header>
+
+    <canvas id="game" width="960" height="320" aria-label="Click Bike game"></canvas>
+
+    <footer>Click fast enough to reach the finish line. Score counts clicks and time.</footer>
+  </div>
+
+  <div id="winOverlay" class="overlay" style="display:none">
+    <div class="card" id="winCard">
+      <h2 style="margin:0 0 8px 0;color:var(--accent)">You reached the finish!</h2>
+      <div id="stats" style="margin-bottom:12px">Time: 0.00s · Clicks: 0</div>
+      <div style="display:flex;gap:8px;justify-content:center">
+        <button id="restart">Play Again</button>
+        <button id="share" style="background:#49a6ff">Share Score</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const info = document.getElementById('info');
+  const winOverlay = document.getElementById('winOverlay');
+  const stats = document.getElementById('stats');
+  const restartBtn = document.getElementById('restart');
+  const shareBtn = document.getElementById('share');
+
+  // Game variables
+  const startX = 60;
+  const finishPadding = 120; // distance from right edge for finish
+  let bikeX = startX;
+  let bikeSpeed = 0; // pixels per second
+  let clicks = 0;
+  let running = false;
+  let startTime = 0;
+  let elapsed = 0;
+
+  // tuning constants (feel free to tweak)
+  const CLICK_BOOST = 220;     // instantaneous speed added (px/s)
+  const MAX_SPEED = 1800;      // cap (px/s)
+  const FRICTION = 0.92;       // per second multiplier (applied via exponent with dt)
+  const DISTANCE_TOTAL = 1000; // logical distance (for percent display) mapped to finish line
+
+  // sound: short beep per click
+  let audioCtx = null;
+  function beep(freq = 880, time = 0.06) {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      const o = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      o.type = 'square';
+      o.frequency.value = freq;
+      g.gain.value = 0.06;
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start();
+      g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + time);
+      o.stop(audioCtx.currentTime + time + 0.02);
+    } catch (e) { /* ignore on browsers blocking autoplay */ }
+  }
+
+  // responsive canvas scaling
+  function fitCanvas() {
+    const ratio = window.devicePixelRatio || 1;
+    const styleW = Math.min(window.innerWidth - 32, 1000);
+    const styleH = 320;
+    canvas.style.width = styleW + 'px';
+    canvas.style.height = styleH + 'px';
+    canvas.width = Math.floor(styleW * ratio);
+    canvas.height = Math.floor(styleH * ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+  }
+  window.addEventListener('resize', fitCanvas);
+  fitCanvas();
+
+  // compute finish X in canvas coordinates
+  function finishX() {
+    return canvas.width / (window.devicePixelRatio || 1) - finishPadding;
+  }
+
+  // draw scene
+  function draw() {
+    const W = canvas.width / (window.devicePixelRatio || 1);
+    const H = canvas.height / (window.devicePixelRatio || 1);
+
+    // sky background (retro gradient)
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, '#071019');
+    g.addColorStop(1, '#04202a');
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,W,H);
+
+    // ground
+    const groundY = H - 60;
+    ctx.fillStyle = '#0f3b45';
+    ctx.fillRect(0, groundY, W, 80);
+
+    // road stripe
+    ctx.fillStyle = '#103f49';
+    ctx.fillRect(0, groundY + 30, W, 8);
+    // dashed center line
+    ctx.strokeStyle = '#2b7a86';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([18, 22]);
+    ctx.beginPath();
+    ctx.moveTo(0, groundY + 34);
+    ctx.lineTo(W, groundY + 34);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // finish line flag
+    const fx = finishX();
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(fx, groundY - 42, 6, 78);
+    // checkered flag
+    ctx.save();
+    ctx.translate(fx + 6, groundY - 40);
+    ctx.scale(1.2,1.2);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        ctx.fillStyle = (r + c) % 2 ? '#000' : '#fff';
+        ctx.fillRect(c*10, r*8, 10, 8);
+      }
+    }
+    ctx.restore();
+
+    // simple parallax mountains / retro sun
+    ctx.fillStyle = '#08313a';
+    ctx.beginPath();
+    ctx.moveTo(20, groundY);
+    ctx.quadraticCurveTo(160, groundY - 120, 300, groundY);
+    ctx.fill();
+
+    ctx.fillStyle = '#0b2b32';
+    ctx.beginPath();
+    ctx.moveTo(340, groundY);
+    ctx.quadraticCurveTo(520, groundY - 140, 700, groundY);
+    ctx.fill();
+
+    // bike drawing
+    drawBike(bikeX, groundY - 6);
+
+    // HUD
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(10, 10, 220, 64);
+    ctx.fillStyle = '#cfeef8';
+    ctx.font = '12px "Courier New", monospace';
+    ctx.fillText(`Speed: ${ (bikeSpeed).toFixed(0) } px/s`, 18, 30);
+    const pct = Math.min(100, Math.round( (bikeX - startX) / (finishX() - startX) * 100 ));
+    ctx.fillText(`Progress: ${pct}%`, 18, 48);
+    ctx.fillText(`Clicks: ${clicks}`, 18, 66);
+  }
+
+  function drawBike(x, y) {
+    // simple retro pixel-ish bicycle
+    const wheelR = 14;
+    // wheels
+    ctx.fillStyle = '#0b1214';
+    ctx.beginPath(); ctx.arc(x, y, wheelR, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ffcc33';
+    ctx.beginPath(); ctx.arc(x, y, 6, 0, Math.PI*2); ctx.fill();
+
+    ctx.fillStyle = '#0b1214';
+    ctx.beginPath(); ctx.arc(x + 56, y, wheelR, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ffcc33';
+    ctx.beginPath(); ctx.arc(x + 56, y, 6, 0, Math.PI*2); ctx.fill();
+
+    // frame
+    ctx.strokeStyle = '#cfeef8';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(x + 6, y - 4);
+    ctx.lineTo(x + 18, y - 18);
+    ctx.lineTo(x + 44, y - 10);
+    ctx.lineTo(x + 36, y - 2);
+    ctx.stroke();
+
+    // handlebar
+    ctx.strokeStyle = '#ffcc33';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(x + 46, y - 10);
+    ctx.lineTo(x + 54, y - 18);
+    ctx.stroke();
+
+    // seat + rider (retro blocky)
+    ctx.fillStyle = '#ffcc33';
+    ctx.fillRect(x + 22, y - 28, 14, 6); // seat
+    ctx.fillStyle = '#cfeef8';
+    ctx.fillRect(x + 24, y - 44, 10, 12); // torso
+    ctx.fillRect(x + 18, y - 54, 6, 6); // head
+    // shadow
+    ctx.fillStyle = 'rgba(0,0,0,0.16)';
+    ctx.fillRect(x - 4, y + wheelR - 4, 80, 6);
+  }
+
+  // game loop
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); // clamp big frames
+    last = now;
+
+    if (running) {
+      // exponentially apply friction: speed *= FRICTION ^ dt
+      bikeSpeed *= Math.pow(FRICTION, dt);
+      // update position
+      bikeX += bikeSpeed * dt;
+      elapsed = (performance.now() - startTime) / 1000;
+      // detect finish
+      if (bikeX >= finishX()) {
+        running = false;
+        showWin();
+      }
+    }
+
+    // keep bike from going off-left
+    bikeX = Math.max(startX, bikeX);
+
+    // update HUD text element (DOM)
+    const pct = Math.min(100, Math.round( (bikeX - startX) / (finishX() - startX) * 100 ));
+    info.textContent = `Speed: ${bikeSpeed.toFixed(0)} | Distance: ${pct}% (${ (bikeX - startX).toFixed(0) } / ${ (finishX() - startX).toFixed(0) })`;
+
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  // clicking behavior
+  function onUserClick(ev) {
+    // start game timer on first click
+    if (!running) {
+      running = true;
+      startTime = performance.now() - (elapsed*1000 || 0);
+    }
+    clicks++;
+    // increase speed by CLICK_BOOST (scaled by canvas size)
+    bikeSpeed += CLICK_BOOST * ((canvas.width / (window.devicePixelRatio||1)) / 960);
+    if (bikeSpeed > MAX_SPEED) bikeSpeed = MAX_SPEED;
+    beep(900 - Math.min(600, bikeSpeed/3), 0.05 + Math.min(0.06, bikeSpeed/8000));
+  }
+
+  // show win overlay
+  function showWin() {
+    stats.textContent = `Time: ${elapsed.toFixed(2)}s · Clicks: ${clicks}`;
+    winOverlay.style.display = 'flex';
+  }
+
+  // reset game
+  function reset() {
+    bikeX = startX;
+    bikeSpeed = 0;
+    clicks = 0;
+    elapsed = 0;
+    running = false;
+    winOverlay.style.display = 'none';
+  }
+
+  // share (simple copy to clipboard)
+  shareBtn.addEventListener('click', async () => {
+    const text = `Click Bike — Time ${elapsed.toFixed(2)}s · Clicks ${clicks}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      shareBtn.textContent = 'Copied!';
+      setTimeout(()=>shareBtn.textContent = 'Share Score', 1500);
+    } catch {
+      alert(text);
+    }
+  });
+
+  restartBtn.addEventListener('click', () => {
+    reset();
+  });
+
+  // Attach mouse/touch handlers
+  function bindInput() {
+    document.addEventListener('mousedown', onUserClick);
+    document.addEventListener('touchstart', (e) => { e.preventDefault(); onUserClick(); }, {passive:false});
+    window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space') {
+        e.preventDefault();
+        onUserClick();
+      }
+      if (e.key === 'r' || e.key === 'R') reset();
+    });
+  }
+  bindInput();
+
+  // start loop
+  requestAnimationFrame(loop);
+
+  // initial instructions beep to unlock audio on some browsers after a user gesture
+  canvas.addEventListener('click', () => { if (!audioCtx) beep(880, 0.02); }, {once:true});
+
+  // expose for debugging in console (optional)
+  window._clickBike = { reset, onUserClick };
+
+})();
+</script>
+</body>
+</html>
